@@ -14,5 +14,5 @@ Run:
 python3 main.py
 ```
 
-This writes `output/title.txt` and `output/robot-bread.webp`.
+This writes `output/title.txt` and `output/entry.png` (1024x1024).
 See `transcripts.md` for the making-of notes.
