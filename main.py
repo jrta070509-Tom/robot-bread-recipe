@@ -299,13 +299,24 @@ def render():
 
 def main():
     img = render()
-    out_dir = Path("output")
-    out_dir.mkdir(exist_ok=True)
-    img.save(out_dir / "entry.png", optimize=True)
-    (out_dir / "title.txt").write_text(TITLE + "\n", encoding="utf-8")
+    written = []
+    # Judging sandbox: repo copy may be read-only, /output is writable.
+    # Write there first and never let the local copy crash the run.
     if os.path.isdir("/output"):
         img.save("/output/entry.png", optimize=True)
-    print(f"wrote {out_dir / 'entry.png'} ({SIZE}x{SIZE})")
+        Path("/output/title.txt").write_text(TITLE + "\n", encoding="utf-8")
+        written.append("/output/entry.png")
+    try:
+        out_dir = Path("output")
+        out_dir.mkdir(exist_ok=True)
+        img.save(out_dir / "entry.png", optimize=True)
+        (out_dir / "title.txt").write_text(TITLE + "\n", encoding="utf-8")
+        written.append(str(out_dir / "entry.png"))
+    except OSError as exc:
+        print(f"local output skipped: {exc}")
+    if not written:
+        raise SystemExit("no writable output directory")
+    print(f"wrote {', '.join(written)} ({SIZE}x{SIZE})")
 
 
 if __name__ == "__main__":
