@@ -4,7 +4,8 @@
 A tiny, earnest kitchen robot, dusted in flour, proudly holds up a
 hilariously lopsided sourdough loaf it baked from a handwritten recipe.
 
-The picture is drawn entirely with Pillow shapes (no embedded image data).
+The picture is drawn entirely with code shapes (no embedded image data),
+using only the Python standard library so it runs in a bare sandbox.
 Running this program writes a 1024x1024 PNG to ./output/entry.png and,
 when /output exists (the make.fun judging sandbox), to /output/entry.png.
 """
@@ -12,14 +13,216 @@ when /output exists (the make.fun judging sandbox), to /output/entry.png.
 import math
 import os
 import random
+import struct
+import zlib
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFilter
 
 TITLE = "The Recipe He Left Behind"
 SIZE = 1024
 SCALE = 2  # supersample, then downscale for smooth edges
 W = SIZE * SCALE
+
+
+class Canvas:
+    """A tiny RGB raster canvas with a PNG writer (stdlib only)."""
+
+    def __init__(self, width, height, color):
+        self.width = width
+        self.height = height
+        self.pixels = bytearray(bytes(color) * (width * height))
+
+    def set_pixel(self, x, y, color):
+        if 0 <= x < self.width and 0 <= y < self.height:
+            i = (y * self.width + x) * 3
+            self.pixels[i:i + 3] = bytes(color[:3])
+
+    def fill_span(self, y, x0, x1, color):
+        if y < 0 or y >= self.height:
+            return
+        x0 = max(0, x0)
+        x1 = min(self.width - 1, x1)
+        if x1 < x0:
+            return
+        i = (y * self.width + x0) * 3
+        self.pixels[i:i + (x1 - x0 + 1) * 3] = bytes(color[:3]) * (x1 - x0 + 1)
+
+    def downscale(self, factor):
+        out = Canvas(self.width // factor, self.height // factor, (0, 0, 0))
+        n = factor * factor
+        for y in range(out.height):
+            for x in range(out.width):
+                r = g = b = 0
+                for dy in range(factor):
+                    base = ((y * factor + dy) * self.width + x * factor) * 3
+                    for dx in range(factor):
+                        i = base + dx * 3
+                        r += self.pixels[i]
+                        g += self.pixels[i + 1]
+                        b += self.pixels[i + 2]
+                j = (y * out.width + x) * 3
+                out.pixels[j:j + 3] = bytes((r // n, g // n, b // n))
+        return out
+
+    def save(self, path):
+        raw = bytearray()
+        stride = self.width * 3
+        for y in range(self.height):
+            raw.append(0)
+            raw += self.pixels[y * stride:(y + 1) * stride]
+
+        def chunk(kind, data):
+            body = kind + data
+            return (struct.pack(">I", len(data)) + body
+                    + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", self.width,
+                                             self.height, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+               + chunk(b"IEND", b""))
+        Path(path).write_bytes(png)
+
+
+class Draw:
+    """The handful of shape primitives this picture needs."""
+
+    def __init__(self, canvas):
+        self.c = canvas
+
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (int(round(v)) for v in xy)
+        if fill:
+            for y in range(y0, y1 + 1):
+                self.c.fill_span(y, x0, x1, fill)
+        if outline:
+            for k in range(width):
+                self.rectangle([x0 + k, y0 + k, x1 - k, y0 + k], fill=outline)
+                self.rectangle([x0 + k, y1 - k, x1 - k, y1 - k], fill=outline)
+                self.rectangle([x0 + k, y0 + k, x0 + k, y1 - k], fill=outline)
+                self.rectangle([x1 - k, y0 + k, x1 - k, y1 - k], fill=outline)
+
+    def _ellipse_span(self, xy, shrink):
+        x0, y0, x1, y1 = xy
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2 - shrink), max(0.5, (y1 - y0) / 2 - shrink)
+        for y in range(int(math.floor(cy - ry)), int(math.ceil(cy + ry)) + 1):
+            t = (y - cy) / ry
+            if abs(t) <= 1:
+                dx = rx * math.sqrt(1 - t * t)
+                yield y, int(math.ceil(cx - dx)), int(math.floor(cx + dx))
+
+    def ellipse(self, xy, fill=None, outline=None, width=1):
+        if fill:
+            for y, a, b in self._ellipse_span(xy, 0):
+                self.c.fill_span(y, a, b, fill)
+        if outline:
+            inner = {y: (a, b) for y, a, b in self._ellipse_span(xy, width)}
+            for y, a, b in self._ellipse_span(xy, 0):
+                if y in inner:
+                    ia, ib = inner[y]
+                    self.c.fill_span(y, a, ia - 1, outline)
+                    self.c.fill_span(y, ib + 1, b, outline)
+                else:
+                    self.c.fill_span(y, a, b, outline)
+
+    def rounded_rectangle(self, xy, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = xy
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+
+        def span(y, shrink):
+            rr = max(0.0, r - shrink)
+            dy = 0.0
+            if y < y0 + r:
+                dy = (y0 + r) - y
+            elif y > y1 - r:
+                dy = y - (y1 - r)
+            inset = shrink
+            if dy > rr:
+                return None
+            if dy > 0:
+                inset = shrink + rr - math.sqrt(max(0.0, rr * rr - dy * dy)) \
+                    + (r - rr)
+            return int(math.ceil(x0 + inset)), int(math.floor(x1 - inset))
+
+        if fill:
+            for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+                sp = span(y, 0)
+                if sp:
+                    self.c.fill_span(y, sp[0], sp[1], fill)
+        if outline:
+            for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+                outer, inner = span(y, 0), span(y, width)
+                if not outer:
+                    continue
+                if inner and inner[0] <= inner[1]:
+                    self.c.fill_span(y, outer[0], inner[0] - 1, outline)
+                    self.c.fill_span(y, inner[1] + 1, outer[1], outline)
+                else:
+                    self.c.fill_span(y, outer[0], outer[1], outline)
+
+    def polygon(self, pts, fill=None, outline=None, width=1):
+        pts = [(float(x), float(y)) for x, y in pts]
+        if fill:
+            ys = [p[1] for p in pts]
+            for y in range(int(math.floor(min(ys))),
+                           int(math.ceil(max(ys))) + 1):
+                nodes = []
+                for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+                    if (ay <= y < by) or (by <= y < ay):
+                        nodes.append(ax + (y - ay) / (by - ay) * (bx - ax))
+                nodes.sort()
+                for a, b in zip(nodes[::2], nodes[1::2]):
+                    self.c.fill_span(y, int(math.ceil(a)),
+                                     int(math.floor(b)), fill)
+        if outline:
+            self.line(pts + pts[:1], fill=outline, width=width)
+
+    def line(self, pts, fill=None, width=1, joint=None):
+        pts = [(float(x), float(y)) for x, y in pts]
+        if len(pts) == 1:
+            pts = pts * 2
+        half = width / 2
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            x_lo = int(math.floor(min(ax, bx) - half - 1))
+            x_hi = int(math.ceil(max(ax, bx) + half + 1))
+            y_lo = int(math.floor(min(ay, by) - half - 1))
+            y_hi = int(math.ceil(max(ay, by) + half + 1))
+            dx, dy = bx - ax, by - ay
+            length2 = dx * dx + dy * dy or 1.0
+            for y in range(y_lo, y_hi + 1):
+                run = None
+                for x in range(x_lo, x_hi + 2):
+                    t = ((x - ax) * dx + (y - ay) * dy) / length2
+                    t = max(0.0, min(1.0, t))
+                    px, py = ax + t * dx, ay + t * dy
+                    inside = (x - px) ** 2 + (y - py) ** 2 <= half * half
+                    if inside and run is None:
+                        run = x
+                    elif not inside and run is not None:
+                        self.c.fill_span(y, run, x - 1, fill)
+                        run = None
+
+    def arc(self, xy, start=0, end=360, fill=None, width=1):
+        x0, y0, x1, y1 = xy
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        steps = max(24, int(abs(end - start) * 2))
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start + (end - start) * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.line(pts, fill=fill, width=width)
+
+    def pieslice(self, xy, start=0, end=360, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = xy
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        pts = [(cx, cy)]
+        steps = max(24, int(abs(end - start) * 2))
+        for i in range(steps + 1):
+            a = math.radians(start + (end - start) * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polygon(pts, fill=fill, outline=outline, width=width)
 
 # Palette: warm kitchen, cream robot, golden bread.
 INK = (74, 48, 38)
@@ -228,15 +431,10 @@ def draw_robot(draw):
     ellipse(draw, (486, 128, 538, 180), CORAL, INK, 6)
     ellipse(draw, (498, 138, 518, 156), (255, 210, 190))
 
-    # Chef hat, slightly askew, dusted with flour.
-    hat = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hat)
+    # Chef hat, dusted with flour.
     for hx, hy, hr in [(452, 226, 58), (512, 198, 70), (574, 226, 58)]:
-        hd.ellipse(box(hx - hr, hy - hr, hx + hr, hy + hr), fill=FLOUR,
-                   outline=INK, width=s(6))
-    rounded(hd, (424, 222, 600, 282), 24, FLOUR, INK, 6)
-    hat = hat.rotate(6, resample=Image.BICUBIC, center=(s(512), s(250)))
-    return hat
+        ellipse(draw, (hx - hr, hy - hr, hx + hr, hy + hr), FLOUR, INK, 6)
+    rounded(draw, (424, 222, 600, 282), 24, FLOUR, INK, 6)
 
 
 def draw_props(draw):
@@ -278,12 +476,10 @@ def flour_dust(draw, seed=11):
 
 
 def render():
-    img = Image.new("RGB", (W, W), WALL_TOP)
-    draw = ImageDraw.Draw(img, "RGBA")
+    img = Canvas(W, W, WALL_TOP)
+    draw = Draw(img)
     draw_background(draw)
-    hat = draw_robot(draw)
-    img.paste(hat, (0, 0), hat)
-    draw = ImageDraw.Draw(img, "RGBA")
+    draw_robot(draw)
     # Loaf held proudly at waist height, apron still showing above it.
     draw_loaf(draw, 512, 706)
     steam_hearts(draw)
@@ -293,8 +489,7 @@ def render():
             line(draw, [(hx + fx, hy - 24), (hx + fx, hy + 2)], INK, 4)
     draw_props(draw)
     flour_dust(draw)
-    img = img.resize((SIZE, SIZE), Image.LANCZOS)
-    return img.filter(ImageFilter.UnsharpMask(radius=2, percent=60))
+    return img.downscale(SCALE)
 
 
 def main():
@@ -303,13 +498,13 @@ def main():
     # Judging sandbox: repo copy may be read-only, /output is writable.
     # Write there first and never let the local copy crash the run.
     if os.path.isdir("/output"):
-        img.save("/output/entry.png", optimize=True)
+        img.save("/output/entry.png")
         Path("/output/title.txt").write_text(TITLE + "\n", encoding="utf-8")
         written.append("/output/entry.png")
     try:
         out_dir = Path("output")
         out_dir.mkdir(exist_ok=True)
-        img.save(out_dir / "entry.png", optimize=True)
+        img.save(out_dir / "entry.png")
         (out_dir / "title.txt").write_text(TITLE + "\n", encoding="utf-8")
         written.append(str(out_dir / "entry.png"))
     except OSError as exc:
